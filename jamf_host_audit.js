@@ -6,21 +6,31 @@
 // dscl, launchctl, ...) and fetches the public SOFA macOS feed. Run as root (sudo) for full coverage:
 // computer-level profiles, the bootstrap token and the FileVault recovery key are readable only by root.
 // Sources for each rule's wording are quoted in RULE_SOURCES.md.
-// Secret rule: reports carry names, states and counts only. Profile-conflict values are reduced to their types.
+// Secret rule: reports carry names, states and counts only. Profile-conflict values are reduced to true, false or a type.
 
 ObjC.import('Foundation');
 ObjC.import('stdio');
+ObjC.bindFunction('umask', ['unsigned short', ['unsigned short']]);
 
-const VERSION = '2.1.1';
+const VERSION = '2.1.2';
 const SEVERITIES = ['Critical', 'High', 'Medium', 'Low'];
 const SOFA_URL = 'https://sofafeed.macadmins.io/v1/macos_data_feed.json';
 const SECRET_KEY = /password|passwd|passphrase|secret|token|credential|private_?key|\bpsk\b|api_?key/i;
-const REMOTE_CONTROL_BUNDLE = /teamviewer|anydesk|splashtop|logmein|screenconnect|rustdesk|bomgar|beyondtrust/i;
-const REMOTE_CONTROL_APPS = {
-  'TeamViewer': /^teamviewer/i, 'AnyDesk': /^anydesk/i, 'Splashtop': /^splashtop/i, 'LogMeIn': /^logmein/i,
-  'ScreenConnect': /screenconnect|connectwise control/i, 'RustDesk': /^rustdesk/i,
-  'Chrome Remote Desktop': /chrome remote desktop/i,
+const REMOTE_CONTROL_TOOLS = {
+  'TeamViewer': {app: /^teamviewer/i, identifier: /teamviewer/i},
+  'AnyDesk': {app: /^anydesk/i, identifier: /anydesk/i},
+  'Splashtop': {app: /^splashtop/i, identifier: /splashtop/i},
+  'LogMeIn': {app: /^logmein/i, identifier: /logmein/i},
+  'ScreenConnect': {app: /screenconnect|connectwise control/i, identifier: /screenconnect|connectwisecontrol/i},
+  'RustDesk': {app: /^rustdesk/i, identifier: /rustdesk/i},
+  'BeyondTrust': {app: /^bomgar|^beyondtrust.*(remote|support|jump)/i, identifier: /bomgar|beyondtrust/i},
+  'Chrome Remote Desktop': {app: /chrome remote desktop/i, identifier: /chromoting/i},
 };
+const remoteControlTool = (kind, text) => Object.keys(REMOTE_CONTROL_TOOLS).find(name => REMOTE_CONTROL_TOOLS[name][kind].test(text));
+const BROAD_GROUP = /^(.*\\)?(everyone|staff|localaccounts|netaccounts|domain users|authenticated users|all users)$/i;
+const ABSENT_PREFERENCE_KEY = /domain\/default pair[\s\S]*does not exist|Could not find key '[^']*' in domain/i;
+const PRIVATE_UMASK = 0o077;
+const LONGEST_GRACE_SECONDS = 300;
 const SHELL_IDENTIFIERS = new Set(['com.apple.Terminal', 'com.googlecode.iterm2', 'dev.warp.Warp-Stable', '/bin/bash',
   '/bin/zsh', '/bin/sh', '/usr/bin/python3', '/usr/bin/osascript', '/usr/bin/perl', '/usr/bin/ruby']);
 // Payload types macOS treats as one setting per key.
@@ -65,14 +75,14 @@ class NotApplicable extends Error {}
 function shq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 
 // Run a command through /bin/sh; stdout (plus stderr unless stderr is false) and the exit status. Never throws.
-// limit (seconds) kills a slow command: perl's alarm survives exec, so SIGALRM ends it with exit 142.
+// limit (seconds) kills a command that hangs: perl's alarm survives exec, so SIGALRM ends it with exit 142.
 // --fixture FILE replays recorded {command: {out, rc}} answers instead (tests); unknown commands give rc 127.
 let FIXTURE = null;
 const LIMIT = 60;
 const TIMED_OUT = 142;
-function sh(cmd, {limit = 0, stderr = true} = {}) {
+function sh(cmd, {limit = LIMIT, stderr = true} = {}) {
   if (FIXTURE) return FIXTURE.commands[cmd] || {out: '', rc: 127};
-  const run = limit ? `/usr/bin/perl -e 'alarm shift; exec @ARGV' ${limit} ${cmd}` : cmd;
+  const run = `/usr/bin/perl -e 'alarm shift; exec @ARGV' ${limit} ${cmd}`;
   try {
     const out = app.doShellScript(`{ ${run} ; } ${stderr ? '2>&1' : '2>/dev/null'}; printf '\\n__RC=%s' $?`, {alteringLineEndings: false});
     const at = out.lastIndexOf('\n__RC=');
@@ -95,8 +105,21 @@ function must(cmd, opts) {
 function readDefault(cmd) {
   const r = sh(cmd);
   if (r.rc === 0) return r.out.trim();
-  if (r.rc === 1 && /domain\/default pair[\s\S]*does not exist/i.test(r.out)) return null;
+  if (r.rc === 1 && ABSENT_PREFERENCE_KEY.test(r.out)) return null;
   throw new MissingData(failure(cmd, r));
+}
+
+function collectMissing(missing, check) {
+  try { check(); } catch (e) {
+    if (!(e instanceof MissingData)) throw e;
+    missing.push(e.message);
+  }
+}
+function orUnknown(read) {
+  try { return read(); } catch (e) {
+    if (!(e instanceof MissingData)) throw e;
+    return 'unknown';
+  }
 }
 
 function plist(text) {
@@ -137,7 +160,7 @@ function verCmp(a, b) { for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[
 
 function safeValue(key, value) {
   if (SECRET_KEY.test(key)) return '<set>';
-  if (typeof value === 'boolean') return '<boolean>';
+  if (typeof value === 'boolean') return String(value);
   if (typeof value === 'number') return '<number>';
   if (typeof value === 'string') return '<string>';
   return `<${Array.isArray(value) ? 'array' : typeof value}>`;
@@ -162,7 +185,7 @@ const fvStatus = () => once('fv', () => must('/usr/bin/fdesetup status'));
 const fvOn = () => /FileVault is On/.test(fvStatus()) && !/Decryption in progress/.test(fvStatus());
 // rc is non-zero when profiles failed or timed out; then nothing below it is evidence.
 const enrollment = () => once('enroll', () => {
-  const {out, rc} = sh('/usr/bin/profiles status -type enrollment', {limit: LIMIT});
+  const {out, rc} = sh('/usr/bin/profiles status -type enrollment');
   const mdm = (out.match(/MDM enrollment:\s*(.*)/) || [])[1] || '';
   return {rc, enrolled: /^Yes/.test(mdm), approved: /User Approved/i.test(mdm), dep: /Enrolled via DEP:\s*Yes/.test(out),
           server: ((out.match(/MDM server:\s*(\S+)/) || [])[1] || '').replace(/^https?:\/\//, '').split('/')[0]};
@@ -174,16 +197,19 @@ function enrolled() {
 }
 const hardware = () => once('hw', () => {
   try {
-    return JSON.parse(sh('/usr/sbin/system_profiler SPHardwareDataType -json', {limit: LIMIT}).out).SPHardwareDataType[0];
+    return JSON.parse(sh('/usr/sbin/system_profiler SPHardwareDataType -json').out).SPHardwareDataType[0];
   } catch (e) { return {}; }
 });
 // The version plus its Background Security Improvement suffix, if any (for example "26.3.1 (a)").
 const osVersion = () => once('os', () => {
+  const version = must('/usr/bin/sw_vers -productVersion');
+  if (!/^\d+(\.\d+)*$/.test(version)) throw new MissingData('sw_vers gave no macOS version');
   const extra = sh('/usr/bin/sw_vers -productVersionExtra');
-  return [sh('/usr/bin/sw_vers -productVersion').out, extra.rc === 0 ? extra.out : ''].filter(Boolean).join(' ');
+  return [version, extra.rc === 0 ? extra.out : ''].filter(Boolean).join(' ');
 });
 const osNote = () => SOFA.note + (/\(/.test(osVersion()) ? `; compared including the Background Security Improvement suffix of ${osVersion()}` : '');
 
+const HIGHEST_BUILT_IN_UID = 1;
 // Local user records and their UIDs. listed = names in the admin group's own GroupMembership (for notes only).
 const users = () => once('users', () => {
   const names = must('/usr/bin/dscl . -list /Users').split('\n').map(s => s.trim()).filter(Boolean);
@@ -213,7 +239,7 @@ function mustBeAdmin(name) {
 // Installed configuration profiles, each payload flattened to {PayloadType, ...PayloadContent}.
 // Computer-level profiles are listed only for root. A failed or unreadable listing is missing evidence.
 const profiles = () => once('profiles', () => {
-  const text = must('/usr/bin/profiles show -type configuration -output stdout-xml', {limit: LIMIT, stderr: false});
+  const text = must('/usr/bin/profiles show -type configuration -output stdout-xml', {stderr: false});
   const data = plist(text);
   if (!data && text.trim()) throw new MissingData('profiles gave output that is not a readable property list');
   const out = [];
@@ -243,8 +269,7 @@ const label = p => `${p.name} (${p.level})`;
 let SOFA = {feed: null, note: 'SOFA feed not loaded'};
 function loadSofa(offline) {
   if (offline) { SOFA = {feed: null, note: 'SOFA feed not fetched (--offline)'}; return; }
-  const r = sh(`/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 0 --max-time 20 --max-filesize 20971520 ${shq(SOFA_URL)}`,
-    {limit: LIMIT});
+  const r = sh(`/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 0 --max-time 20 --max-filesize 20971520 ${shq(SOFA_URL)}`);
   try {
     const feed = JSON.parse(r.out);
     if (!Array.isArray(feed.OSVersions) || !feed.OSVersions.every(o => Array.isArray(o.SecurityReleases))) throw new Error();
@@ -263,9 +288,12 @@ function osBaseline() {
     majors[verTuple(rel[0].ProductVersion)[0]] = {name: o.OSVersion, releases: rel, latest};
   }
   const supported = Object.keys(majors).map(Number).sort((a, b) => b - a).slice(0, 3);
+  if (!supported.length) throw new MissingData('the SOFA feed lists no macOS releases');
   if (verTuple(osVersion())[0] > supported[0]) throw new MissingData(`SOFA does not list macOS ${osVersion()} yet`);
   return {majors, supported};
 }
+const releaseLabel = release => `${release.ProductVersion} (${String(release.ReleaseDate).slice(0, 10)})`;
+const outsideRegularUpdates = () => `macOS ${osVersion()} no longer gets regular security updates`;
 
 // ---- rules ---------------------------------------------------------------------------------------
 
@@ -280,9 +308,9 @@ rule('FV-01', 'FileVault is off', 'Critical', 'FileVault',
   'The startup disk is not encrypted, so its data can be read if the Mac is lost or stolen.',
   'Scope a FileVault profile (with the recovery-key escrow payload) to this Mac in Jamf, or turn FileVault on in Privacy & Security settings.',
   [DOC.FV], () => {
-    if (fvOn()) return res([], 1, 'startup disk', fvStatus().split('\n')[0]);
+    if (fvOn()) return res([], 1, 'startup disk', fvStatus().replace(/\s+/g, ' '));
     let note;
-    try { note = hasPayload('com.apple.MCX.FileVault2') ? 'A FileVault enforcement payload IS installed but has not worked: check deferrals and the secure-token user.' : 'No installed profile enforces FileVault.'; }
+    try { note = payloadsOf('com.apple.MCX.FileVault2').some(([, c]) => c.Enable === 'On') ? 'A FileVault enforcement payload IS installed but has not worked: check deferrals and the secure-token user.' : 'No installed profile enforces FileVault.'; }
     catch (e) { note = `Whether a FileVault profile is installed is unknown: ${e.message}.`; }
     return res([item('Startup disk', fvStatus().replace(/\s+/g, ' '))], 1, 'startup disk', note);
   });
@@ -295,6 +323,8 @@ rule('FV-03', 'FileVault is on but no personal recovery key exists', 'Critical',
     const r = sh('/usr/bin/fdesetup haspersonalrecoverykey'), has = r.out.trim();
     // The exit status that goes with "false" is undocumented, so the answer decides; any other output is no evidence.
     if (has !== 'true' && has !== 'false') throw new MissingData(`fdesetup haspersonalrecoverykey gave no answer (exit ${r.rc})`);
+    if (has === 'false' && /Encryption in progress/.test(fvStatus()))
+      throw new MissingData('fdesetup can answer "false" until encryption finishes; run the audit again afterwards');
     return res(has === 'true' ? [] : [item('Personal recovery key', `fdesetup haspersonalrecoverykey: ${has}`)], 1, 'startup disk');
   });
 rule('FV-04', 'No recovery-key escrow profile is installed', 'Medium', 'FileVault',
@@ -324,7 +354,7 @@ rule('MDM-03', 'No bootstrap token is escrowed', 'Medium', 'MDM health',
   [DOC.BOOTSTRAP], () => {
     if (!enrolled().enrolled) throw new NotApplicable('not enrolled in MDM (MDM-02)');
     if (!isRoot()) throw new MissingData('profiles status -type bootstraptoken needs the admin password');
-    const out = must('/usr/bin/profiles status -type bootstraptoken', {limit: LIMIT});
+    const out = must('/usr/bin/profiles status -type bootstraptoken');
     const escrowed = /escrowed to server:\s*YES/i.test(out);
     return res(escrowed ? [] : [item('Bootstrap token', out.replace(/profiles:\s*/g, '').replace(/\s*\n\s*/g, '; '))], 1, 'MDM enrollment');
   });
@@ -355,7 +385,7 @@ rule('ACC-03', 'No working admin account for IT', 'High', 'Accounts',
   'Re-create the managed admin or management account from Jamf (LAPS), and check that it works before removing any other admin.',
   [DOC.LAPS], () => {
     const u = users(), me = consoleUser();
-    const candidates = u.names.filter(n => n !== 'root' && n !== me && u.uids[n] >= 500);
+    const candidates = u.names.filter(n => n !== 'root' && n !== me && u.uids[n] > HIGHEST_BUILT_IN_UID);
     const working = candidates.filter(n => isAdmin(n).member);
     if (!working.length) candidates.forEach(mustBeAdmin);   // a failed lookup leaves "no IT admin" unproven
     const rest = u.listed.filter(n => n !== 'root' && n !== me);
@@ -367,39 +397,41 @@ rule('ACC-06', 'The Guest account is on', 'Medium', 'Accounts',
   'A guest login gives anyone at the keyboard a session on the Mac.',
   'Remove the guest keys from the profile, and keep guest off in one login-window profile only.',
   [], () => {
-    const items = [];
-    if (readDefault('/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow GuestEnabled') === '1')
-      items.push(item('Login window', 'GuestEnabled=1'));
-    let note = '', missing = [];
-    try {
+    const items = [], missing = [];
+    collectMissing(missing, () => {
+      if (readDefault('/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow GuestEnabled') === '1')
+        items.push(item('Login window', 'GuestEnabled=1'));
+    });
+    collectMissing(missing, () => {
       for (const p of computerProfiles()) for (const c of p.payloads)
-        if (c.EnableGuestAccount === true || c.DisableGuestAccount === false) items.push(item(label(p), `${c.PayloadType} enables Guest`));
-    } catch (e) {
-      if (!items.length) throw e;   // a profile could still enable Guest
-      note = 'Profiles not checked: ' + e.message + '.';
-      missing.push(e.message);
-    }
-    return res(items, 1, 'login window', note, '', missing);
+        if (c.EnableGuestAccount === true) items.push(item(label(p), `${c.PayloadType} enables Guest`));
+    });
+    return res(items, 1, 'login window', '', '', missing);
   });
 rule('ACC-07', 'Automatic login is on', 'High', 'Accounts',
   'Anyone who restarts this Mac reaches the chosen account\'s desktop without a password. macOS turns automatic login off when FileVault is on, so automatic login also means the disk is not encrypted.',
   'Turn on FileVault (FV-01), which turns automatic login off, and turn automatic login off in Users & Groups settings.',
   [DOC.AUTOLOGIN], () => {
     const user = readDefault('/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser');
-    return res(user ? [item(user, `automatic login; FileVault ${fvOn() ? 'on' : 'off'}`)] : [], 1, 'login window');
+    return res(user ? [item(user, `automatic login; FileVault ${orUnknown(() => (fvOn() ? 'on' : 'off'))}`)] : [], 1, 'login window');
   });
 rule('ACC-08', 'A Platform SSO profile makes users administrators', 'High', 'Accounts',
-  'With UserAuthorizationMode set to Admin, macOS adds each user who authenticates with Platform SSO to the local administrators group. NewUserAuthorizationMode Admin does the same for accounts created at sign-in.',
-  'Set UserAuthorizationMode and NewUserAuthorizationMode to Standard (or Groups with an admin group).',
+  'With UserAuthorizationMode set to Admin, macOS adds each user who authenticates with Platform SSO to the local administrators group. NewUserAuthorizationMode Admin does the same for accounts created at sign-in. In Groups mode, every member of an AdministratorGroups group becomes an administrator.',
+  'Set UserAuthorizationMode and NewUserAuthorizationMode to Standard (or Groups with a small, dedicated admin group).',
   [DOC.PSSO], () => {
     const found = payloadsOf('com.apple.extensiblesso');
-    const items = [];
+    const items = [], reviewed = [];
     for (const [p, c] of found) {
       const ps = c.PlatformSSO || {};
-      const modes = ['UserAuthorizationMode', 'NewUserAuthorizationMode'].filter(k => ps[k] === 'Admin');
-      if (modes.length) items.push(item(label(p), modes.map(k => `${k}=Admin`).join(', ')));
+      const modes = ['UserAuthorizationMode', 'NewUserAuthorizationMode'];
+      const problems = modes.filter(k => ps[k] === 'Admin').map(k => `${k}=Admin`);
+      const groups = modes.some(k => ps[k] === 'Groups') ? (ps.AdministratorGroups || []) : [];
+      const broad = groups.filter(g => BROAD_GROUP.test(g));
+      if (broad.length) problems.push(`AdministratorGroups includes ${broad.join(', ')}`);
+      reviewed.push(...groups);
+      if (problems.length) items.push(item(label(p), problems.join('; ')));
     }
-    return res(items, found.length, 'SSO extension payloads');
+    return res(items, found.length, 'SSO extension payloads', reviewed.length ? `Groups that get administrator rights: ${reviewed.join(', ')}.` : '');
   });
 rule('DIR-01', 'This Mac is bound to Active Directory', 'Low', 'Accounts',
   'Bound Macs keep a computer-account password and cache mobile-account passwords. Away from the organisation\'s network, mobile accounts can still sign in, but password changes made off the network fall out of sync with AD and the login keychain, and accounts that are not mobile accounts cannot sign in.',
@@ -430,7 +462,7 @@ rule('NET-01', 'The macOS firewall is off', 'High', 'Remote access',
   });
 rule('NET-02', 'SSH (Remote Login) is on', 'High', 'Remote access',
   'Remote Login lets every account in its "Allow access for" list sign in with a password from any network the Mac joins. The macOS firewall does not block services turned on in Sharing settings.',
-  'Turn off "Ensure SSH is running" (enrollment) and the startup-script SSH option (check-in) in Jamf, then disable sshd.',
+  'Turn off "Ensure SSH is enabled" (user-initiated enrollment settings) and the startup-script SSH option (check-in settings) in Jamf, then turn off Remote Login.',
   [DOC.FIREWALL_SETTINGS], () => {
     const on = launchdLoaded('com.openssh.sshd');
     return res(on ? [item('com.openssh.sshd', 'loaded in launchd (Remote Login on)')] : [], 1, 'sharing service');
@@ -452,24 +484,28 @@ rule('NET-04', 'Third-party remote-control apps are installed', 'Medium', 'Remot
   [], () => {
     const apps = ['/Applications', '/Applications/Utilities'].concat(consoleUser() ? [`/Users/${consoleUser()}/Applications`] : []);
     const found = {}, add = (name, path) => (found[name] = found[name] || []).push(path);
+    const missing = [];
     let listed = 0;
     for (const d of apps.concat(['/Library/LaunchDaemons', '/Library/LaunchAgents', '/opt'])) {
       const r = sh(`/bin/ls -1 ${shq(d)}`);
-      if (r.rc !== 0) continue;   // a folder that could not be listed was not checked
+      if (r.rc !== 0) {
+        if (!/No such file or directory/.test(r.out)) missing.push(`${d} could not be listed`);
+        continue;
+      }
       listed += 1;
       for (const n of r.out.split('\n').filter(Boolean)) {
         const path = `${d}/${n}`;
         if (apps.includes(d)) {
           if (!n.endsWith('.app')) continue;
-          for (const [name, pat] of Object.entries(REMOTE_CONTROL_APPS)) if (pat.test(n)) add(name, path);
+          const tool = remoteControlTool('app', n);
+          if (tool) add(tool, path);
           continue;
         }
-        const hit = `${n} ${n.endsWith('.plist') ? launchdLabel(path) : ''}`.match(REMOTE_CONTROL_BUNDLE);
-        if (hit) add(Object.keys(REMOTE_CONTROL_APPS).find(k => REMOTE_CONTROL_APPS[k].test(hit[0])) || hit[0], path);
+        const tool = remoteControlTool('identifier', `${n} ${n.endsWith('.plist') ? launchdLabel(path) : ''}`);
+        if (tool) add(tool, path);
       }
     }
-    if (!listed) throw new MissingData('none of the application, launchd or /opt folders could be listed');
-    return res(Object.entries(found).map(([n, paths]) => item(n, paths.join(', '))), listed, 'folders');
+    return res(Object.entries(found).map(([n, paths]) => item(n, paths.join(', '))), listed, 'folders', '', '', missing);
   });
 function launchdLabel(path) {
   const d = FIXTURE ? plist(readFile(path) || '') : ObjC.deepUnwrap($.NSDictionary.dictionaryWithContentsOfFile(path));
@@ -480,6 +516,14 @@ function launchdLoaded(label) {
   const rc = sh(`/bin/launchctl print system/${label} >/dev/null`).rc;
   if (rc !== 0 && rc !== 113) throw new MissingData(`launchctl could not report ${label} (exit ${rc})`);
   return rc === 0;
+}
+function currentWifiSecurity() {
+  const text = must('/usr/sbin/system_profiler SPAirPortDataType -json', {stderr: false});
+  let hardwarePorts;
+  try { hardwarePorts = JSON.parse(text).SPAirPortDataType || []; }
+  catch (e) { throw new MissingData('system_profiler gave Wi-Fi data that is not readable'); }
+  return hardwarePorts.flatMap(port => port.spairport_airport_interfaces || [])
+    .map(i => (i.spairport_current_network_information || {}).spairport_security_mode).find(Boolean) || '';
 }
 function wifiPayloads() { return payloadsOf('com.apple.wifi.managed'); }
 rule('NET-05', 'A Wi-Fi profile defines an open network (no encryption)', 'Medium', 'Remote access',
@@ -526,11 +570,7 @@ rule('NET-07', 'Enterprise Wi-Fi does not pin its RADIUS server certificate', 'H
         items.push(item(label(p), `SSID ${JSON.stringify(c.SSID_STR)}: TLSAllowTrustExceptions=true re-enables the trust prompt`));
     }
     if (eap) return res(items, eap, 'enterprise Wi-Fi payloads');
-    let mode = '';
-    try {
-      for (const i of JSON.parse(sh('/usr/sbin/system_profiler SPAirPortDataType -json', {limit: LIMIT}).out).SPAirPortDataType[0].spairport_airport_interfaces || [])
-        mode = mode || ((i.spairport_current_network_information || {}).spairport_security_mode || '');
-    } catch (e) { /* no Wi-Fi data: decide on profiles alone */ }
+    const mode = currentWifiSecurity();
     if (/enterprise/i.test(mode))
       return res([item('No managed 802.1X Wi-Fi profile', `connected with ${mode.replace('spairport_security_mode_', '')}, but no installed profile carries EAP settings, so the user decided RADIUS trust at join time`)],
         1, 'Wi-Fi connection');
@@ -542,10 +582,11 @@ rule('OS-01', 'This Mac misses fixes for actively exploited vulnerabilities', 'C
   'Apple\'s security notes for these fixes say Apple "is aware of a report" that the issue may have been exploited (sometimes on iPhone or iPad rather than Mac). This Mac does not have the release that fixes them.',
   'Enforce the update with a Managed Software Update plan or DDM software-update declaration.',
   [DOC.APPLE_SEC, DOC.SOFA], () => {
-    const {majors} = osBaseline(), v = verTuple(osVersion()), info = majors[v[0]];
+    const {majors, supported} = osBaseline(), v = verTuple(osVersion()), info = majors[v[0]];
     if (!info) throw new MissingData(`SOFA does not track macOS ${osVersion()}`);
     const missing = [...new Set(info.releases.filter(r => verCmp(verTuple(r.ProductVersion), v) > 0)
       .flatMap(r => r.ActivelyExploitedCVEs || []))].sort();
+    if (!missing.length && !supported.includes(v[0])) throw new NotApplicable(`${outsideRegularUpdates()} (OS-03), so later exploited-CVE fixes may never reach it`);
     return res(missing.length ? [item(`macOS ${osVersion()}`, `missing ${missing.length} exploited-CVE fixes (${missing.slice(0, 6).join(', ')}${missing.length > 6 ? '…' : ''})`)] : [],
       1, 'macOS install', osNote());
   });
@@ -554,18 +595,18 @@ rule('OS-02', 'This Mac is behind the latest security release for its macOS vers
   'Enforce updates with a deadline (Managed Software Updates or DDM) and track the stragglers.',
   [DOC.APPLE_SEC, DOC.SOFA], () => {
     const {majors, supported} = osBaseline(), v = verTuple(osVersion());
-    if (!supported.includes(v[0])) throw new NotApplicable(`macOS ${osVersion()} is no longer supported (OS-03)`);
-    const latest = majors[v[0]].latest;
-    return res(verCmp(v, verTuple(latest.ProductVersion)) < 0
-      ? [item(`macOS ${osVersion()}`, `older than ${latest.ProductVersion} (${String(latest.ReleaseDate).slice(0, 10)})`)] : [],
-      1, 'macOS install', osNote());
+    const {latest} = majors[v[0]] || {};
+    const behind = latest && verCmp(v, verTuple(latest.ProductVersion)) < 0;
+    if (!behind && !supported.includes(v[0])) throw new NotApplicable(`${outsideRegularUpdates()} (OS-03)`);
+    return res(behind ? [item(`macOS ${osVersion()}`, `older than ${releaseLabel(latest)}`)] : [], 1, 'macOS install', osNote());
   });
-rule('OS-03', 'This Mac runs a macOS version that no longer gets security updates', 'High', 'Updates',
-  'Apple says older macOS versions do not get every known security fix, and in practice it has shipped security updates only for the current macOS and the two before it. This Mac runs an older version than that.',
+rule('OS-03', 'This Mac runs a macOS version that no longer gets regular security updates', 'High', 'Updates',
+  'Apple says older macOS versions do not get every known security fix. In practice, regular security updates go to the current macOS and the two before it. An older version gets an occasional update at most, so known vulnerabilities stay open.',
   'Upgrade or replace this Mac; block it from sensitive resources until then.',
   [DOC.SW_UPDATES, DOC.APPLE_SEC, DOC.SOFA], () => {
-    const {supported} = osBaseline(), v = verTuple(osVersion());
-    return res(supported.includes(v[0]) ? [] : [item(`macOS ${osVersion()}`, `supported: ${supported.join(', ')}`)], 1, 'macOS install', SOFA.note);
+    const {majors, supported} = osBaseline(), v = verTuple(osVersion()), info = majors[v[0]];
+    return res(supported.includes(v[0]) ? [] : [item(`macOS ${osVersion()}`, `regular updates go to macOS ${supported.join(', ')}`
+      + (info ? `; newest release for macOS ${v[0]}: ${releaseLabel(info.latest)}` : ''))], 1, 'macOS install', SOFA.note);
   });
 
 // Platform security
@@ -573,13 +614,13 @@ rule('SEC-01', 'SIP or Gatekeeper is off', 'High', 'Platform security',
   'System Integrity Protection and Gatekeeper block tampering with system files and unsigned apps.',
   'Re-enable from Recovery (csrutil enable) and with spctl; investigate why they were turned off.',
   [], () => {
-    const commands = [['System Integrity Protection', '/usr/bin/csrutil status', /status: enabled/],
-                      ['Gatekeeper', '/usr/sbin/spctl --status', /assessments enabled/]];
+    const commands = [['System Integrity Protection', '/usr/bin/csrutil status', /status:/, /status: enabled/],
+                      ['Gatekeeper', '/usr/sbin/spctl --status', /assessments (enabled|disabled)/, /assessments enabled/]];
     const items = [], missing = [];
     let checked = 0;
-    for (const [name, command, enabled] of commands) {
+    for (const [name, command, answered, enabled] of commands) {
       const r = sh(command);
-      if (r.rc !== 0) { missing.push(failure(command, r)); continue; }
+      if (!answered.test(r.out)) { missing.push(failure(command, r)); continue; }
       checked += 1;
       if (!enabled.test(r.out)) items.push(item(name, r.out.replace(/\s+/g, ' ')));
     }
@@ -597,28 +638,37 @@ rule('SEC-04', 'No profile requires a password after the screen saver starts', '
   'No installed profile requires a password after the screen saver starts (askForPassword). Whether this Mac locks is left to the user\'s Lock Screen setting, which the user can change or delay.',
   'Add askForPassword=true and askForPasswordDelay=0 to the all-computers screen-saver profile.',
   [DOC.SCREENSAVER], () => {
-    const asks = payloadsOf('com.apple.screensaver').filter(([, c]) => c.askForPassword === true);
-    // A grace period over 5 minutes (2147483647 turns the requirement off) is not enforcement.
-    const validDelay = c => typeof c.askForPasswordDelay === 'number' && Number.isFinite(c.askForPasswordDelay)
-      && c.askForPasswordDelay >= 0 && c.askForPasswordDelay <= 300;
-    const ok = asks.filter(([, c]) => validDelay(c));
-    const invalidDelay = asks.some(([, c]) => typeof c.askForPasswordDelay !== 'number'
-      || !Number.isFinite(c.askForPasswordDelay) || c.askForPasswordDelay < 0);
-    const delayList = asks.map(([p, c]) => `${p.name}: ${c.askForPasswordDelay === undefined ? 'missing' : c.askForPasswordDelay}`).join(', ');
+    const saver = payloadsOf('com.apple.screensaver');
+    const asks = saver.filter(([, c]) => c.askForPassword === true);
+    const delays = saver.filter(([, c]) => 'askForPasswordDelay' in c);
+    const isDelay = d => typeof d === 'number' && Number.isFinite(d) && d >= 0;
+    const enforced = asks.length > 0 && delays.length > 0
+      && delays.every(([, c]) => isDelay(c.askForPasswordDelay) && c.askForPasswordDelay <= LONGEST_GRACE_SECONDS);
+    const graces = payloadsOf('com.apple.mobiledevice.passwordpolicy')
+      .filter(([, c]) => isDelay(c.maxGracePeriod) && c.maxGracePeriod * 60 <= LONGEST_GRACE_SECONDS);
     const me = consoleUser();
     // sysadminctl reports the calling user's setting, so as root ask on behalf of the signed-in user.
     const cmd = isRoot() ? `/usr/bin/sudo -n -u ${shq(me)} /usr/sbin/sysadminctl -screenLock status` : '/usr/sbin/sysadminctl -screenLock status';
     const now = me ? sh(cmd).out.replace(/^.*\]\s*/s, '') : '';
-    return res(ok.length ? [] : [item('Screen saver', asks.length
-      ? `askForPassword is set, but askForPasswordDelay is ${invalidDelay ? 'missing or invalid' : 'over 300 seconds'} (${delayList})`
-      : 'no installed profile sets askForPassword')], 1, 'Mac',
-      (ok.length ? `Enforced by: ${ok.map(([p]) => p.name).join(', ')}. ` : '') + (now ? `User setting: ${now}.` : ''));
+    const seconds = /delay is immediate/.test(now) ? 0 : Number((now.match(/delay is (\d+) seconds/) || [])[1]);
+    const confirmed = !asks.length && graces.length > 0 && seconds <= LONGEST_GRACE_SECONDS;
+    const names = rows => rows.map(([p]) => p.name).join(', ');
+    let problem = 'no installed profile sets askForPassword';
+    if (asks.length) problem = `askForPassword is set, but askForPasswordDelay is ${delays.length && delays.every(([, c]) => isDelay(c.askForPasswordDelay))
+      ? `over ${LONGEST_GRACE_SECONDS} seconds` : 'missing or invalid'} (${(delays.length ? delays : asks).map(([p, c]) =>
+      `${p.name}: ${c.askForPasswordDelay === undefined ? 'missing' : c.askForPasswordDelay}`).join(', ')})`;
+    else if (graces.length) problem = `a passcode profile sets maxGracePeriod (${names(graces)}), but this Mac does not lock within ${LONGEST_GRACE_SECONDS} seconds`;
+    return res(enforced || confirmed ? [] : [item('Screen saver', problem)], 1, 'Mac',
+      (enforced ? `Enforced by: ${names(asks)}. ` : confirmed ? `Passcode profile sets maxGracePeriod: ${names(graces)}. ` : '')
+      + (now ? `User setting: ${now}.` : ''));
   });
 rule('SEC-05', 'No password policy applies', 'High', 'Platform security',
   'The login password also unlocks FileVault. Without a password policy only macOS\'s built-in rule applies.',
   'Scope a password policy to all managed Macs (keep only documented exceptions). Apple deprecates the Passcode payload in macOS 27; use the PasscodeSettings declaration there.',
   [DOC.PASSCODE, DOC.PASSCODE_DDM], () => {
-    const pol = plist(must('/usr/bin/pwpolicy getaccountpolicies')) || {};
+    const text = must('/usr/bin/pwpolicy getaccountpolicies'), parsed = plist(text);
+    if (!parsed && !/^Getting [a-z ]*account policies$/i.test(text)) throw new MissingData('pwpolicy gave output that is not a readable policy');
+    const pol = parsed || {};
     // com.apple.defaultpasswordpolicy.* is macOS's own built-in rule, not a managed policy.
     const ids = (pol.policyCategoryPasswordContent || []).map(p => p.policyIdentifier || '?')
       .filter(id => !/^com\.apple\.defaultpasswordpolicy/.test(id));
@@ -646,35 +696,32 @@ rule('PRF-01', 'Installed profiles set the same key to different values', 'High'
     }
     return res(items, Object.keys(seen).length, 'payload keys');
   });
-function pppc() { return payloadsOf('com.apple.TCC.configuration-profile-policy'); }
+const pppc = () => payloadsOf('com.apple.TCC.configuration-profile-policy');
+function pppcGrants(services) {
+  const entries = pppc().flatMap(([p, c]) => services.flatMap(service => ((c.Services || {})[service] || []).map(e => (
+    {profile: p, service, identifier: e.Identifier || '', target: JSON.stringify([service, e.Identifier, e.CodeRequirement || '']),
+     allows: e.Allowed === true || e.Allowed === 1 || e.Authorization === 'Allow',
+     denies: e.Allowed === false || e.Allowed === 0 || e.Authorization === 'Deny'}))));
+  const denied = new Set(entries.filter(e => e.denies).map(e => e.target));
+  return entries.filter(e => e.allows && !denied.has(e.target));
+}
 rule('PRF-04', 'A privacy profile gives Full Disk Access to Terminal or a script interpreter', 'Medium', 'Profiles',
   'Anything run through that shell inherits Full Disk Access to mail, messages, Safari data and other users\' files.',
   'Grant Full Disk Access to the specific signed tool that needs it, never to a shell or Terminal.',
   [DOC.PPPC], () => {
-    const all = pppc(), items = [];
-    for (const [p, c] of all) for (const e of ((c.Services || {}).SystemPolicyAllFiles || [])) {
-      const allowed = e.Allowed === true || e.Allowed === 1 || e.Authorization === 'Allow';
-      if (allowed && SHELL_IDENTIFIERS.has(e.Identifier)) items.push(item(label(p), `Full Disk Access → ${e.Identifier}`));
-    }
-    return res(items, all.length, 'privacy payloads', '', items.length ? 'High' : '');
+    const items = pppcGrants(['SystemPolicyAllFiles']).filter(g => SHELL_IDENTIFIERS.has(g.identifier))
+      .map(g => item(label(g.profile), `Full Disk Access → ${g.identifier}`));
+    return res(items, pppc().length, 'privacy payloads', '', items.length ? 'High' : '');
   });
-rule('PRF-06', 'A privacy profile gives remote-control apps full disk, screen and accessibility access', 'Medium', 'Profiles',
-  'The remote-control tool can then read every file and drive the session on this Mac, so its accounts become keys to it.',
+rule('PRF-06', 'A privacy profile gives remote-control apps full disk or accessibility access', 'Medium', 'Profiles',
+  'Full Disk Access lets the remote-control tool read every file, and Accessibility lets it drive the session. Its accounts then become keys to this Mac.',
   'Scope these approvals only to Macs that support staff need to reach.',
   [DOC.PPPC], () => {
-    const all = pppc(), items = [];
-    for (const [p, c] of all) {
-      const grants = new Set();
-      for (const [svc, entries] of Object.entries(c.Services || {})) {
-        if (!['SystemPolicyAllFiles', 'ScreenCapture', 'Accessibility', 'PostEvent'].includes(svc)) continue;
-        for (const e of entries || []) {
-          const allowed = e.Allowed === true || e.Allowed === 1 || ['Allow', 'AllowStandardUserToSetSystemService'].includes(e.Authorization);
-          if (allowed && REMOTE_CONTROL_BUNDLE.test(e.Identifier || '')) grants.add(`${svc} → ${e.Identifier}`);
-        }
-      }
-      if (grants.size) items.push(item(label(p), [...grants].sort().join('; ')));
-    }
-    return res(items, all.length, 'privacy payloads');
+    const byProfile = new Map();
+    for (const g of pppcGrants(['SystemPolicyAllFiles', 'Accessibility', 'PostEvent']))
+      if (remoteControlTool('identifier', g.identifier))
+        byProfile.set(g.profile, (byProfile.get(g.profile) || new Set()).add(`${g.service} → ${g.identifier}`));
+    return res([...byProfile].map(([p, grants]) => item(label(p), [...grants].sort().join('; '))), pppc().length, 'privacy payloads');
   });
 
 // ---- run and report ----------------------------------------------------------------------------------
@@ -711,7 +758,7 @@ function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
 function facts() {
   const hw = hardware(), e = enrollment();
   return [['Mac', sh('/usr/sbin/scutil --get ComputerName').out || '?'],
-          ['macOS', osVersion()],
+          ['macOS', orUnknown(osVersion)],
           ['Model', [hw.machine_name, hw.chip_type || hw.cpu_type].filter(Boolean).join(', ') || '?'],
           ['Signed-in user', consoleUser() || 'nobody'],
           ['MDM', e.rc !== 0 ? 'unknown' : e.enrolled ? `${e.server}${e.approved ? '' : ' (not user approved)'}` : 'not enrolled'],
@@ -768,6 +815,7 @@ function renderHtml(results, assets, reasons) {
 }
 
 function run(argv) {
+  $.umask(PRIVATE_UMASK);
   const opt = {};
   for (let i = 0; i < argv.length; i++) {
     if (['--html', '--json', '--assets', '--fixture'].includes(argv[i])) opt[argv[i].slice(2)] = argv[++i];

@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.1.2 (2026-12-25)
+
+This release corrects results that were wrong or lost, mostly because the test data did not match what macOS prints.
+
+### Findings that were lost
+
+- SEC-01 reports Gatekeeper off. `spctl --status` exits 1 in that case, and 2.1.1 treated the exit code as missing evidence.
+- ACC-07 and ACC-06 understand the text that `defaults` prints for an absent key on macOS 27. Before, a healthy Mac got SKIP and an incomplete report.
+- ACC-07 reports automatic login even when the FileVault state is unknown. ACC-06 still reads the profiles when the login-window preference is unreadable.
+- OS-02 also checks a macOS version outside the three newest, so a Mac on 14.8.9 learns about 14.8.10. OS-01 no longer passes a version that gets no regular updates.
+- NET-04 finds BeyondTrust and Bomgar apps, and the launch items of Chrome Remote Desktop and ConnectWise Control. A folder that exists but cannot be listed marks the report incomplete.
+- ACC-08 reports Platform SSO Groups mode when `AdministratorGroups` has a broad group such as Domain Users, and lists the other groups in the note.
+
+### Findings that were wrong
+
+- OS-03 says that an older macOS version gets no regular security updates, and names its newest release. It skips when the macOS version is unknown or the SOFA feed is empty.
+- FV-03 skips when the recovery-key answer is "false" during encryption. FV-01 calls a FileVault payload enforcement only when `Enable` is On.
+- ACC-03 accepts an admin account with a UID below 500.
+- ACC-06 no longer reads `DisableGuestAccount=false` as Guest on.
+- SEC-04 reads the two screen-saver keys across profiles. It accepts a passcode profile with `maxGracePeriod` when the Mac confirms the lock delay.
+- SEC-05 and NET-07 skip, and mark the report incomplete, when their command gives no readable answer.
+- PRF-04 and PRF-06 honor a Deny in another profile. PRF-06 no longer counts screen-recording entries, because a profile cannot grant that access.
+
+### Security
+
+- The launcher uses one `sudo -k` command, so it asks for the password once and caches nothing. Ctrl-C during the audit now removes the temporary folder.
+- The launcher no longer refuses the password step for an app on an iCloud-synced Desktop. iCloud adds a Finder tag that `codesign --strict` rejects. The check still finds a changed or added file.
+- A direct run never leaves the report readable by other accounts while it writes the file.
+- Every command has the 60-second limit, not only `profiles`, `system_profiler` and `curl`.
+
+### Report
+
+- PRF-01 shows true and false for conflicting switches. Keys that can hold a secret stay hidden.
+- NET-02 uses the current Jamf name, "Ensure SSH is enabled".
+
+### Tests
+
+- Added 30 tests, 6 of them for the launcher, and corrected the recorded output of `spctl`, `defaults` and `ls`.
+
 ## Documentation update (2026-11-09)
 
 - Added a standalone offline HTML viewer for the Understand Anything graph, with node selection, search, relationships, and guided tour. Published the HTML as a v2.1.1 release asset on both repositories.

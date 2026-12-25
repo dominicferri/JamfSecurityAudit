@@ -49,9 +49,11 @@ Quotes:
 Source: https://support.apple.com/guide/deployment/depc4c80847a/web (Apple Platform Deployment, "About software updates")
 > Note: Because of dependency on architecture and system changes to any current version of Apple operating systems (for example, iOS 27, macOS 27, and so on), not all known security issues are addressed in previous versions (for example, iOS 26, macOS 26, and so on).
 
-Source: https://support.apple.com/en-us/100100 (Apple security releases). This shows the practice, not a policy. On 14 Sep 2026 Apple released "macOS Golden Gate 27", "macOS Tahoe 26.7", and "macOS Sequoia 15.8". On 28 Sep 2026 it released "macOS Tahoe 26.7.1" and "macOS Sequoia 15.8.1". The most recent Sonoma entry is "macOS Sonoma 14.8.9", dated 06 Aug 2026.
+Source: https://support.apple.com/en-us/100100 (Apple security releases). This shows the practice, not a policy. On 14 Sep 2026 Apple released "macOS Golden Gate 27", "macOS Tahoe 26.7", and "macOS Sequoia 15.8". On 28 Sep 2026 it released "macOS Tahoe 26.7.1" and "macOS Sequoia 15.8.1". The most recent Sonoma entry at that time was "macOS Sonoma 14.8.9", dated 06 Aug 2026.
 
-**Suggested wording:** "Apple states that versions before the current macOS do not receive all known security fixes. In practice, Apple shipped security updates only for the current release and the two before it. Older releases get no fixes at all."
+Checked again on 25 Dec 2026: the same page lists "macOS Sonoma 14.8.10", dated 21 Dec 2026. An older version can still get an occasional update, so "no fixes at all" was wrong.
+
+**Suggested wording:** "Apple states that versions before the current macOS do not receive all known security fixes. In practice, regular security updates go to the current release and the two before it. An older release gets an occasional update at most."
 
 ---
 
@@ -115,6 +117,11 @@ Source: https://support.apple.com/en-us/102316
 > You might still need to enter your password when your Mac wakes from sleep or stops using the screen saver. You can change this behavior as follows:
 
 > macOS Ventura 13 or later: Choose System Settings from the Apple menu [Apple logo], then click Lock Screen in the sidebar. Configure the "Require password after screen saver begins or display is turned off" setting as desired.
+
+Source: https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.mobiledevice.passwordpolicy.yaml (`maxGracePeriod`)
+> On macOS, the system translates this grace period value to screen-saver settings.
+
+The source does not say whether the translation also sets `askForPassword`. For this reason, SEC-04 also requires a matching answer from `sysadminctl -screenLock status`.
 
 macOS default value: NOT FOUND. The pages mh11784, mchlp2270, mchl4b68853d and 102316 do not state the default.
 
@@ -377,3 +384,20 @@ Source: https://support.apple.com/guide/deployment/dep88f99b98a/web (Kernel Exte
 > Supported approval method: Requires user approval.
 
 **Suggested wording:** "MDM enrollment is not user-approved, so macOS does not apply PPPC (privacy), Kernel Extension Policy, or System Extensions payloads from Jamf."
+
+---
+
+## 14. PRF-04 and PRF-06: Privacy Preferences grants
+
+**Earlier draft:** "A privacy profile gives remote-control apps full disk, screen and accessibility access."
+
+**Verdict: PARTLY.** A profile can grant Full Disk Access and Accessibility. It cannot grant screen recording. When two entries conflict, the Deny applies.
+
+Quotes:
+
+Source: https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.TCC.configuration-profile-policy.yaml
+> In the case of conflicting specifications, the most restrictive setting (deny) is used.
+
+> Allows the application to capture (read) the contents of the system display. A profile can't grant access to the contents; it can only deny it.
+
+**Suggested wording:** "A privacy profile gives remote-control apps full disk or accessibility access."

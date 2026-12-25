@@ -2,17 +2,29 @@
 import json
 import os
 import plistlib
+import pty
+import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / 'jamf_host_audit.js'
+LAUNCHER = HERE / 'run-jamfsecurityaudit.command'
 SOFA_URL = 'https://sofafeed.macadmins.io/v1/macos_data_feed.json'
 CURL = (f"/usr/bin/curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 0 --max-time 20 "
         f"--max-filesize 20971520 '{SOFA_URL}'")
 PROFILES = '/usr/bin/profiles show -type configuration -output stdout-xml'
+FDESETUP = '/usr/bin/fdesetup status'
+SPCTL = '/usr/sbin/spctl --status'
+AIRPORT = '/usr/sbin/system_profiler SPAirPortDataType -json'
+SCREEN_LOCK = "/usr/bin/sudo -n -u 'student' /usr/sbin/sysadminctl -screenLock status"
+LOGINWINDOW = '/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow'
+TCC = 'com.apple.TCC.configuration-profile-policy'
 ENV = dict(os.environ, JAMF_HOST_AUDIT_FIXTURE='1')
 FAKE_WIFI_PASSWORD = 'WifiSecret99'
 SOFA = {'OSVersions': [
@@ -52,7 +64,7 @@ BAD_PROFILES = [
                                         'EAPClientConfiguration': {'AcceptEAPTypes': [25]}})),
     profile('PPPC', ('com.apple.TCC.configuration-profile-policy', {'Services': {
         'SystemPolicyAllFiles': [{'Identifier': 'com.apple.Terminal', 'Allowed': True}],
-        'ScreenCapture': [{'Identifier': 'com.teamviewer.TeamViewer', 'Authorization': 'Allow'}]}})),
+        'Accessibility': [{'Identifier': 'com.teamviewer.TeamViewer', 'Authorization': 'Allow'}]}})),
     profile('Saver', ('com.apple.screensaver', {'idleTime': 900})),
 ]
 GOOD_PROFILES = [
@@ -70,6 +82,19 @@ PWPOLICY_DEFAULT = plistlib.dumps({'policyCategoryPasswordContent': [
     {'policyIdentifier': 'com.apple.defaultpasswordpolicy.fde'}]}).decode()
 PWPOLICY_MANAGED = plistlib.dumps({'policyCategoryPasswordContent': [
     {'policyIdentifier': 'com.apple.defaultpasswordpolicy.fde'}, {'policyIdentifier': 'com.apple.policy.legacy.minChars'}]}).decode()
+
+
+def absent_key(key):
+    return ok(f"Error: Could not find key '{key}' in domain 'com.apple.loginwindow'.", 1)
+
+
+def absent_key_before_macos_27(key):
+    return ok(f'2026-01-01 00:00:00.000 defaults[1:2] \nThe domain/default pair of (/Library/Preferences/com.apple.loginwindow, {key}) '
+              'does not exist', 1)
+
+
+def no_folder(path):
+    return ok(f'ls: {path}: No such file or directory', 1)
 
 
 def bad():
@@ -103,12 +128,12 @@ def bad():
         '/bin/launchctl print system/com.apple.screensharing >/dev/null': ok(),
         "/bin/ls -1 '/Applications'": ok('Safari.app\nTeamViewer.app\nAnyDesk.app'),
         "/bin/ls -1 '/Applications/Utilities'": ok('Terminal.app'),
-        "/bin/ls -1 '/Users/student/Applications'": ok('', 1),
+        "/bin/ls -1 '/Users/student/Applications'": no_folder('/Users/student/Applications'),
         "/bin/ls -1 '/Library/LaunchDaemons'": ok('com.vendor.helper.plist'),
         "/bin/ls -1 '/Library/LaunchAgents'": ok(''),
         "/bin/ls -1 '/opt'": ok('homebrew'),
         '/usr/bin/csrutil status': ok('System Integrity Protection status: disabled.'),
-        '/usr/sbin/spctl --status': ok('assessments disabled'),
+        SPCTL: ok('assessments disabled', 1),
         "/usr/bin/sudo -n -u 'student' /usr/sbin/sysadminctl -screenLock status": ok('2026-10-07 sysadminctl[1:2] screenLock is off'),
         '/usr/bin/pwpolicy getaccountpolicies': ok('Getting global account policies\n' + PWPOLICY_DEFAULT),
         CURL: ok(json.dumps(SOFA)),
@@ -135,8 +160,7 @@ def good():
         "/usr/bin/dsmemberutil checkmembership -U 'admin' -G admin": ok('user is a member of the group'),
         PROFILES: ok(profiles_xml(GOOD_PROFILES)),
         '/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow GuestEnabled': ok('0'),
-        '/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser':
-            ok("The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist", 1),
+        f'{LOGINWINDOW} autoLoginUser': absent_key('autoLoginUser'),
         '/usr/sbin/dsconfigad -show': ok(''),
         '/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate': ok('Firewall is enabled. (State = 1)'),
         '/bin/launchctl print system/com.openssh.sshd >/dev/null': ok('', 113),
@@ -387,6 +411,364 @@ class HostAuditTests(unittest.TestCase):
         self.assertIn('refusing to write through a symlink', p.stderr)
         self.assertEqual(target.read_text(), 'keep')
         self.assertTrue((self.dir / 'r.html').is_symlink())
+
+    def with_profiles(self, *installed):
+        f = good()
+        f['commands'][PROFILES] = ok(profiles_xml(list(installed)))
+        return f
+
+    def test_absent_preference_key_is_understood_on_every_macos(self):
+        for absent in (absent_key, absent_key_before_macos_27):
+            f = good()
+            for key in ('GuestEnabled', 'autoLoginUser'):
+                f['commands'][f'{LOGINWINDOW} {key}'] = absent(key)
+            r, data, _, _ = self.audit(f)
+            self.assertEqual((r['ACC-06']['status'], r['ACC-07']['status']), ('PASS', 'PASS'), absent.__name__)
+            self.assertEqual(data['incomplete'], [])
+
+    def test_unreadable_preference_domain_is_missing_evidence(self):
+        f = good()
+        f['commands'][f'{LOGINWINDOW} autoLoginUser'] = ok("Error: Domain 'com.apple.loginwindow' not found.", 1)
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['ACC-07']['status'], r['ACC-07']['incomplete']), ('SKIP', True))
+
+    def test_gatekeeper_off_is_a_finding(self):
+        f = good()
+        f['commands'][SPCTL] = ok('assessments disabled', 1)
+        r, data, _, _ = self.audit(f)
+        self.assertEqual(r['SEC-01']['status'], 'FAIL')
+        self.assertEqual([i['name'] for i in r['SEC-01']['items']], ['Gatekeeper'])
+        self.assertEqual(data['incomplete'], [])
+
+    def test_automatic_login_is_reported_when_filevault_state_is_unknown(self):
+        f = good()
+        f['commands'][f'{LOGINWINDOW} autoLoginUser'] = ok('student')
+        f['commands'][FDESETUP] = ok('error', 70)
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['ACC-07']['status'], 'FAIL')
+        self.assertIn('FileVault unknown', r['ACC-07']['items'][0]['detail'])
+
+    def test_guest_enabled_by_profile_is_reported_when_the_preference_is_unreadable(self):
+        f = self.with_profiles(profile('Guest', ('com.apple.MCX', {'EnableGuestAccount': True})))
+        f['commands'][f'{LOGINWINDOW} GuestEnabled'] = ok('error', 70)
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['ACC-06']['status'], r['ACC-06']['incomplete']), ('FAIL', True))
+
+    def test_guest_keys_set_to_false_do_not_enable_guest(self):
+        r, _, _, _ = self.audit(self.with_profiles(
+            profile('Guest', ('com.apple.MCX', {'EnableGuestAccount': False, 'DisableGuestAccount': False}))))
+        self.assertEqual(r['ACC-06']['status'], 'PASS')
+
+    def test_disabled_filevault_payload_is_not_called_enforcement(self):
+        f = self.with_profiles(profile('FV', ('com.apple.MCX.FileVault2', {'Enable': 'Off'})))
+        f['commands'][FDESETUP] = ok('FileVault is Off.')
+        r, _, _, _ = self.audit(f)
+        self.assertIn('No installed profile enforces FileVault', r['FV-01']['note'])
+
+    def test_recovery_key_answer_during_encryption_is_not_a_finding(self):
+        f = good()
+        f['commands'][FDESETUP] = ok('FileVault is On.\nEncryption in progress: Percent completed = 3')
+        f['commands']['/usr/bin/fdesetup haspersonalrecoverykey'] = ok('false')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['FV-03']['status'], r['FV-03']['incomplete']), ('SKIP', True))
+        self.assertIn('Encryption in progress', r['FV-01']['note'])
+        f['commands']['/usr/bin/fdesetup haspersonalrecoverykey'] = ok('true')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['FV-03']['status'], 'PASS')
+
+    def test_hidden_admin_with_a_low_uid_is_a_working_admin(self):
+        f = good()
+        f['commands']['/usr/bin/dscl . -list /Users'] = ok('daemon\njamf\nnobody\nroot\nstudent')
+        f['commands']['/usr/bin/dscl . -list /Users UniqueID'] = ok('daemon 1\njamf 80\nnobody -2\nroot 0\nstudent 501')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['ACC-03']['status'], 'PASS')
+        self.assertIn('jamf', r['ACC-03']['note'])
+        f['commands']["/usr/bin/dsmemberutil checkmembership -U 'jamf' -G admin"] = ok('user is not a member of the group')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['ACC-03']['status'], 'FAIL')
+
+    def test_platform_sso_groups_mode_with_a_broad_admin_group(self):
+        def sso(mode, *groups):
+            return self.with_profiles(profile('PSSO', ('com.apple.extensiblesso', {'PlatformSSO': {
+                'UserAuthorizationMode': mode, 'AdministratorGroups': list(groups)}})))
+        r, _, _, _ = self.audit(sso('Groups', 'Mac Admins', 'EXAMPLE\\Domain Users'))
+        self.assertEqual(r['ACC-08']['status'], 'FAIL')
+        self.assertIn('Domain Users', r['ACC-08']['items'][0]['detail'])
+        r, _, _, _ = self.audit(sso('Groups', 'Mac Admins'))
+        self.assertEqual(r['ACC-08']['status'], 'PASS')
+        self.assertIn('Mac Admins', r['ACC-08']['note'])
+        r, _, _, _ = self.audit(sso('Standard', 'Domain Users'))
+        self.assertEqual(r['ACC-08']['status'], 'PASS')
+
+    def test_remote_control_tools_are_found_by_app_and_by_launch_item(self):
+        f = good()
+        f['commands']["/bin/ls -1 '/Applications'"] = ok('BeyondTrust Remote Support Jump Client.app\nBeyondTrust Privilege Management.app\nSafari.app')
+        f['commands']["/bin/ls -1 '/Library/LaunchAgents'"] = ok('org.chromium.chromoting.plist\nconnectwisecontrol-abc123.plist\ncom.vendor.plist')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual({i['name']: i['detail'] for i in r['NET-04']['items']}, {
+            'BeyondTrust': '/Applications/BeyondTrust Remote Support Jump Client.app',
+            'Chrome Remote Desktop': '/Library/LaunchAgents/org.chromium.chromoting.plist',
+            'ScreenConnect': '/Library/LaunchAgents/connectwisecontrol-abc123.plist'})
+
+    def test_one_unlistable_folder_marks_remote_control_check_incomplete(self):
+        f = good()
+        f['commands']["/bin/ls -1 '/Applications'"] = ok('ls: /Applications: Operation not permitted', 1)
+        r, data, _, _ = self.audit(f)
+        self.assertEqual((r['NET-04']['status'], r['NET-04']['incomplete']), ('SKIP', True))
+        self.assertIn('NET-04', ' '.join(data['incomplete']))
+
+    def test_failed_wifi_query_is_missing_evidence(self):
+        for answer in (ok('', 142), ok('not json')):
+            f = self.with_profiles()
+            f['commands'][AIRPORT] = answer
+            r, _, _, _ = self.audit(f)
+            self.assertEqual((r['NET-07']['status'], r['NET-07']['incomplete']), ('SKIP', True))
+            self.assertNotIn('not on an enterprise', r['NET-07']['note'])
+        f['commands'][AIRPORT] = ok('{"SPAirPortDataType": []}')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['NET-07']['status'], r['NET-07']['incomplete']), ('SKIP', False))
+
+    def test_unknown_macos_version_is_missing_evidence(self):
+        for answer in (ok('', 1), ok('')):
+            f = good()
+            f['commands']['/usr/bin/sw_vers -productVersion'] = answer
+            r, data, _, _ = self.audit(f)
+            for rid in ('OS-01', 'OS-02', 'OS-03'):
+                self.assertEqual((r[rid]['status'], r[rid]['incomplete']), ('SKIP', True), rid)
+            self.assertIn(['macOS', 'unknown'], data['facts'])
+
+    def test_empty_sofa_feed_is_missing_evidence(self):
+        f = good()
+        f['commands'][CURL] = ok('{"OSVersions": []}')
+        r, _, _, _ = self.audit(f)
+        for rid in ('OS-01', 'OS-02', 'OS-03'):
+            self.assertEqual((r[rid]['status'], r[rid]['incomplete']), ('SKIP', True), rid)
+
+    def test_older_macos_with_a_late_release(self):
+        feed = json.loads(json.dumps(SOFA))
+        feed['OSVersions'][3]['SecurityReleases'].insert(
+            0, {'ProductVersion': '14.8.10', 'ReleaseDate': '2026-12-21T00:00:00Z', 'ActivelyExploitedCVEs': []})
+        f = good()
+        f['commands'][CURL] = ok(json.dumps(feed))
+        f['commands']['/usr/bin/sw_vers -productVersion'] = ok('14.8.9')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['OS-02']['status'], 'FAIL')
+        self.assertIn('older than 14.8.10', r['OS-02']['items'][0]['detail'])
+        self.assertEqual(r['OS-03']['status'], 'FAIL')
+        self.assertIn('14.8.10 (2026-12-21)', r['OS-03']['items'][0]['detail'])
+        f['commands']['/usr/bin/sw_vers -productVersion'] = ok('14.8.10')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['OS-01']['status'], r['OS-02']['status'], r['OS-03']['status']), ('SKIP', 'SKIP', 'FAIL'))
+
+    def test_screen_saver_keys_in_separate_profiles_count_together(self):
+        def split(*delays):
+            return self.with_profiles(profile('Ask', ('com.apple.screensaver', {'askForPassword': True})),
+                                      *(profile(f'Delay{d}', ('com.apple.screensaver', {'askForPasswordDelay': d})) for d in delays))
+        self.assertEqual(self.audit(split(0))[0]['SEC-04']['status'], 'PASS')
+        self.assertEqual(self.audit(split(0, 2147483647))[0]['SEC-04']['status'], 'FAIL')
+
+    def test_passcode_grace_period_counts_only_when_the_mac_confirms_it(self):
+        f = self.with_profiles(profile('Passcode', ('com.apple.mobiledevice.passwordpolicy', {'maxGracePeriod': 5})))
+        for answer, status in (('screenLock delay is 300 seconds', 'PASS'), ('screenLock delay is immediate', 'PASS'),
+                               ('screenLock delay is 900 seconds', 'FAIL'), ('screenLock is off', 'FAIL')):
+            f['commands'][SCREEN_LOCK] = ok(f'2026-10-07 10:00:00.000 sysadminctl[1:2] {answer}')
+            r, _, _, _ = self.audit(f)
+            self.assertEqual(r['SEC-04']['status'], status, answer)
+
+    def test_unreadable_password_policy_is_missing_evidence(self):
+        f = good()
+        f['commands']['/usr/bin/pwpolicy getaccountpolicies'] = ok('Getting global account policies\ngarbage')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual((r['SEC-05']['status'], r['SEC-05']['incomplete']), ('SKIP', True))
+        f['commands']['/usr/bin/pwpolicy getaccountpolicies'] = ok('Getting global account policies')
+        r, _, _, _ = self.audit(f)
+        self.assertEqual(r['SEC-05']['status'], 'FAIL')
+
+    def test_profile_conflict_shows_booleans_but_not_secrets(self):
+        r, _, _, _ = self.audit(self.with_profiles(
+            profile('A', ('com.apple.loginwindow', {'SHOWFULLNAME': True, 'PasswordHint': True})),
+            profile('B', ('com.apple.loginwindow', {'SHOWFULLNAME': False, 'PasswordHint': False}))))
+        details = {i['name']: i['detail'] for i in r['PRF-01']['items']}
+        self.assertEqual(details['SHOWFULLNAME (com.apple.loginwindow)'], 'A=true, B=false')
+        self.assertEqual(details['PasswordHint (com.apple.loginwindow)'], 'A=<set>, B=<set>')
+
+    def test_privacy_deny_in_another_profile_cancels_the_grant(self):
+        allow = profile('Allow', (TCC, {'Services': {'SystemPolicyAllFiles': [
+            {'Identifier': 'com.apple.Terminal', 'Allowed': True}, {'Identifier': 'com.teamviewer.TeamViewer', 'Authorization': 'Allow'}]}}))
+        deny = profile('Deny', (TCC, {'Services': {'SystemPolicyAllFiles': [
+            {'Identifier': 'com.apple.Terminal', 'Allowed': False}, {'Identifier': 'com.teamviewer.TeamViewer', 'Authorization': 'Deny'}]}}))
+        r, _, _, _ = self.audit(self.with_profiles(allow))
+        self.assertEqual((r['PRF-04']['status'], r['PRF-06']['status']), ('FAIL', 'FAIL'))
+        r, _, _, _ = self.audit(self.with_profiles(allow, deny))
+        self.assertEqual((r['PRF-04']['status'], r['PRF-06']['status']), ('PASS', 'PASS'))
+
+    def test_screen_recording_entries_are_not_grants(self):
+        r, _, _, _ = self.audit(self.with_profiles(profile('PPPC', (TCC, {'Services': {'ScreenCapture': [
+            {'Identifier': 'com.teamviewer.TeamViewer', 'Authorization': 'AllowStandardUserToSetSystemService'},
+            {'Identifier': 'com.philandro.anydesk', 'Authorization': 'Allow'}]}}))))
+        self.assertEqual(r['PRF-06']['status'], 'PASS')
+
+    def test_every_command_has_a_time_limit(self):
+        source = SCRIPT.read_text()
+        self.assertEqual(source.count('const LIMIT = 60;'), 1)
+        harness = self.dir / 'limit.js'
+        harness.write_text(source.replace('const LIMIT = 60;', 'const LIMIT = 1;').replace('function run(argv)', 'function unusedRun(argv)')
+                           + "\nfunction run() { return JSON.stringify([sh('/bin/sleep 4').rc, sh('/bin/echo fine').out]); }\n")
+        p = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', str(harness)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(p.stdout), [142, 'fine'], p.stderr)
+
+    def test_report_is_never_readable_by_others_while_it_is_written(self):
+        assets = self.dir / 'assets.json'
+        assets.write_text(json.dumps({'css': 'x' * 30_000_000}))
+        out = self.dir / 'out'
+        out.mkdir()
+        fixture = self.dir / 'fixture.json'
+        fixture.write_text(json.dumps(good()))
+        modes, done = set(), threading.Event()
+
+        def watch():
+            while not done.is_set():
+                for entry in os.scandir(out):
+                    try:
+                        modes.add(entry.stat(follow_symlinks=False).st_mode & 0o777)
+                    except FileNotFoundError:
+                        pass
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        try:
+            p = subprocess.run(['/bin/sh', '-c', 'umask 022; exec "$@"', 'sh', '/usr/bin/osascript', '-l', 'JavaScript', str(SCRIPT),
+                                '--fixture', str(fixture), '--assets', str(assets), '--html', str(out / 'r.html')],
+                               capture_output=True, text=True, timeout=60, env=ENV)
+        finally:
+            done.set()
+            watcher.join()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual({oct(m) for m in modes}, {'0o600'})
+
+
+STUBS = {
+    'sudo': """#!/bin/bash
+echo "sudo $1 $2" >> "$TEST_ROOT/sudo-calls.txt"
+[ -n "$SUDO_REFUSES" ] && exit "$SUDO_REFUSES"
+[ "$1" = -k ] && shift
+[ "$1" = -v ] && exit 0
+[ $# -gt 0 ] && exec "$@"
+exit 0
+""",
+    'osascript': """#!/bin/bash
+while [ $# -gt 0 ]; do [ "$1" = --html ] && OUT="$2"; shift; done
+echo partial > "$OUT.tmp"
+touch "$TEST_ROOT/audit-started"
+sleep "${AUDIT_SECONDS:-0}"
+[ -n "$AUDIT_FAILS" ] && exit 1
+mv "$OUT.tmp" "$OUT"
+echo '30 of 30 checks passed'
+""",
+    'codesign': """#!/bin/bash
+[ "$1" = --verify ] && [ -n "$APP_WAS_CHANGED" ] && exit 1
+[[ " $* " = *" --strict "* ]] && [ -n "$ICLOUD_FINDER_TAG" ] && exit 1
+echo "TeamIdentifier=not set" >&2
+""",
+    'open': '#!/bin/bash\nexit 0\n',
+}
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.resources = self.root / 'App.app/Contents/Resources'
+        self.scratch = self.root / 'scratch'
+        for d in (self.resources, self.scratch, self.root / 'home', self.root / 'bin'):
+            d.mkdir(parents=True)
+        text = LAUNCHER.read_text().replace('/private/tmp/JamfSecurityAudit.', f'{self.scratch}/JamfSecurityAudit.')
+        for name, body in STUBS.items():
+            stub = self.root / 'bin' / name
+            stub.write_text(body)
+            stub.chmod(0o755)
+            self.assertIn(f'/usr/bin/{name}', text)
+            text = text.replace(f'/usr/bin/{name}', str(stub))
+        (self.resources / 'run.command').write_text(text)
+        shutil.copy(HERE / 'report_assets.json', self.resources)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def launch(self, interrupt=False, **settings):
+        settings.update(HOME=str(self.root / 'home'), TEST_ROOT=str(self.root), TERM='dumb')
+        pid, main = pty.fork()
+        if pid == 0:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.execve('/bin/bash', ['bash', str(self.resources / 'run.command')], dict(os.environ, **settings))
+        output = bytearray()
+
+        def drain():
+            while True:
+                try:
+                    chunk = os.read(main, 4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                output.extend(chunk)
+        reader = threading.Thread(target=drain)
+        reader.start()
+        deadline = time.monotonic() + 20
+        if interrupt:
+            while not (self.root / 'audit-started').exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.write(main, b'\x03')
+        while reader.is_alive() and b'Press Return' not in output and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.write(main, b'\n')
+        reader.join(timeout=10)
+        if reader.is_alive():
+            os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os.close(main)
+        log = self.root / 'sudo-calls.txt'
+        calls = log.read_text().splitlines() if log.exists() else []
+        reports = list((self.root / 'home/Library/Logs/JamfSecurityAudit').glob('*.html'))
+        return output.decode(errors='replace'), calls, reports
+
+    def test_admin_run_asks_once_never_caches_and_leaves_nothing_behind(self):
+        output, calls, reports = self.launch()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(calls[0] == 'sudo -k /bin/sh', calls)
+        self.assertEqual([p.read_text() for p in reports], ['partial\n'])
+        self.assertEqual(reports[0].stat().st_mode & 0o777, 0o600)
+        self.assertIn('30 of 30 checks passed', output)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_icloud_finder_tag_does_not_block_the_admin_run(self):
+        _, calls, reports = self.launch(ICLOUD_FINDER_TAG='1')
+        self.assertEqual((len(calls), len(reports)), (1, 1))
+
+    def test_changed_app_never_asks_for_the_password(self):
+        output, calls, reports = self.launch(APP_WAS_CHANGED='1')
+        self.assertEqual((calls, len(reports)), ([], 1))
+        self.assertIn('will not ask for the admin password', output)
+
+    def test_ctrl_c_during_the_admin_run_cleans_up(self):
+        output, calls, reports = self.launch(interrupt=True, AUDIT_SECONDS='8')
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(reports, [])
+        self.assertIn('Audit cancelled', output)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_refused_or_interrupted_password_runs_the_reduced_audit(self):
+        for number, code in enumerate(('1', '130'), start=1):
+            output, _, reports = self.launch(SUDO_REFUSES=code)
+            self.assertEqual(len(reports), number, code)
+            self.assertIn('No admin password', output)
+            time.sleep(1)
+
+    def test_failed_admin_audit_reports_no_report(self):
+        output, _, reports = self.launch(AUDIT_FAILS='1')
+        self.assertEqual(reports, [])
+        self.assertIn('No report was written', output)
+        self.assertNotIn('No admin password', output)
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
 
 if __name__ == '__main__':

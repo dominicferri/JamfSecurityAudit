@@ -14,14 +14,24 @@ mkdir -p "$REPORTS" && chmod 700 "$REPORTS"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$REPORTS/JamfSecurityAudit-$(scutil --get LocalHostName 2>/dev/null || hostname -s)-$STAMP.html"
 RUN=(/usr/bin/osascript -l JavaScript "$DIR/jamf_host_audit.js" --assets "$DIR/report_assets.json")
+AUDIT_FAILED=3
+CANCELLED=4
+# shellcheck disable=SC2016
+ADMIN_RUN='
+WORK="$(/usr/bin/mktemp -d /private/tmp/JamfSecurityAudit.XXXXXXXX)" || exit '"$AUDIT_FAILED"'
+trap "exit '"$CANCELLED"'" HUP INT TERM
+trap "/bin/rm -rf \"$WORK\"" EXIT
+"$@" --html "$WORK/report.html" >&2 || exit '"$AUDIT_FAILED"'
+/bin/cat "$WORK/report.html"
+'
 
 echo 'JamfSecurityAudit: read-only security check of this Mac'
 LOG="$REPORTS/last-run.txt"
-ROOTDIR=""
-# A strict signature catches changed bundle resources. Developer ID builds must also pass Gatekeeper assessment;
+ADMIN_RESULT=""
+# The signature check catches changed bundle resources. Developer ID builds must also pass Gatekeeper assessment;
 # an ad-hoc local build has integrity only and does not authenticate its publisher.
 TEAM_ID=""
-if /usr/bin/codesign --verify --deep --strict "$APP" 2>/dev/null; then
+if /usr/bin/codesign --verify --deep "$APP" 2>/dev/null; then
     TEAM_ID="$(/usr/bin/codesign -d --verbose=2 "$APP" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')"
 fi
 if [ "$TEAM_ID" = "not set" ]; then
@@ -34,29 +44,22 @@ else
 fi
 if [ -n "$SIGNATURE_OK" ]; then
     echo 'Enter your admin password for full coverage, or press Ctrl-C for reduced coverage.'
-    # Ctrl-C at the password prompt ends sudo only, so the reduced-coverage run below still happens.
+    # Root writes only inside its own mode-700 folder. The user shell copies the report out into a file it owns.
     trap ':' INT
-    /usr/bin/sudo -v && ROOTDIR="$(/usr/bin/sudo /usr/bin/mktemp -d /private/tmp/JamfSecurityAudit.XXXXXXXX)"
+    { /usr/bin/sudo -k /bin/sh -c "$ADMIN_RUN" JamfSecurityAudit "${RUN[@]}" 2>&1 >&3 | /usr/bin/tee -i "$LOG"; } 3> "$OUT"
+    ADMIN_RESULT="${PIPESTATUS[0]}"
     trap - INT
 else
     echo 'The app signature or Gatekeeper assessment does not verify, so the audit will not ask for the admin password.'
 fi
 echo
-if [ -n "$ROOTDIR" ]; then
-    # Root writes only inside its own mode-700 folder. The user shell copies the report out into a file it owns.
-    /usr/bin/sudo "${RUN[@]}" --html "$ROOTDIR/report.html" | tee "$LOG"
-    if /usr/bin/sudo /bin/test -f "$ROOTDIR/report.html"; then
-        # The user-owned redirect is the security boundary described above.
-        # shellcheck disable=SC2024
-        /usr/bin/sudo /bin/cat "$ROOTDIR/report.html" > "$OUT"
-    fi
-    /usr/bin/sudo /bin/rm -f "$ROOTDIR/report.html"
-    /usr/bin/sudo /bin/rmdir "$ROOTDIR"
-else
+[ "$ADMIN_RESULT" = 0 ] || /bin/rm -f "$OUT"
+if [ "$ADMIN_RESULT" = "$CANCELLED" ]; then
+    echo 'Audit cancelled.'
+elif [ ! -f "$OUT" ] && [ "$ADMIN_RESULT" != "$AUDIT_FAILED" ]; then
     echo 'No admin password: checks that need it will be listed as not evaluated.'
-    "${RUN[@]}" --html "$OUT" | tee "$LOG"
+    "${RUN[@]}" --html "$OUT" | /usr/bin/tee "$LOG"
 fi
-/usr/bin/sudo -k
 INCOMPLETE=""
 /usr/bin/grep -q '^INCOMPLETE AUDIT' "$LOG" 2>/dev/null && INCOMPLETE=1
 

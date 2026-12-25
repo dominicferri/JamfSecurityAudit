@@ -3,7 +3,7 @@
 <p align="center">
   <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-F4BD47?style=flat-square&labelColor=000000&logo=apple&logoColor=white">
   <img alt="Language: JavaScript for Automation" src="https://img.shields.io/badge/language-JavaScript%20for%20Automation-C00027?style=flat-square&labelColor=000000">
-  <img alt="Version 2.1.1" src="https://img.shields.io/badge/version-2.1.1-F4BD47?style=flat-square&labelColor=000000">
+  <img alt="Version 2.1.2" src="https://img.shields.io/badge/version-2.1.2-F4BD47?style=flat-square&labelColor=000000">
   <img alt="Audit: read-only" src="https://img.shields.io/badge/audit-read--only-C00027?style=flat-square&labelColor=000000">
 </p>
 
@@ -73,7 +73,7 @@ The audit runs 30 checks in seven areas. Rule IDs stay the same across releases.
 | **Updates** | | |
 | OS-01 | The Mac misses fixes for actively exploited vulnerabilities | **Critical** |
 | OS-02 | The Mac is behind the latest security release for its macOS version | High |
-| OS-03 | The Mac runs a macOS version that no longer gets security updates | High |
+| OS-03 | The Mac runs a macOS version that no longer gets regular security updates | High |
 | **Platform security** | | |
 | SEC-01 | SIP or Gatekeeper is off | High |
 | SEC-02 | Activation Lock is on | Medium |
@@ -82,7 +82,7 @@ The audit runs 30 checks in seven areas. Rule IDs stay the same across releases.
 | **Profiles** | | |
 | PRF-01 | Installed profiles set the same key to different values | High |
 | PRF-04 | A privacy profile gives Full Disk Access to Terminal or a script interpreter | High |
-| PRF-06 | A privacy profile gives remote-control apps full disk, screen and accessibility access | Medium |
+| PRF-06 | A privacy profile gives remote-control apps full disk or accessibility access | Medium |
 
 NET-05 is Low when every open network in the profiles has AutoJoin off. NET-06 is Medium when the network is also open.
 
@@ -96,7 +96,7 @@ The app opens a Terminal window and runs the audit there. Enter your admin passw
 
 Some checks need root. These checks read computer-level profiles, the bootstrap token and the FileVault recovery key. Without the admin password, the audit skips these checks and marks the report incomplete.
 
-The launcher strictly verifies the app's code signature before it asks for the password. A Developer ID build must also pass Gatekeeper assessment. An ad-hoc local build verifies bundle integrity but does not authenticate who built it.
+The launcher verifies the app's code signature before it asks for the password. A Developer ID build must also pass Gatekeeper assessment. An ad-hoc local build verifies bundle integrity but does not authenticate who built it. The check finds a damaged app, but it doesn't stop somebody who is able to change the app, because they can also sign it again. On a shared Mac, keep the app in `/Applications` with root as its owner, so only an administrator can change it.
 
 ### Where the report goes
 
@@ -104,7 +104,7 @@ The launcher saves each report in `~/Library/Logs/JamfSecurityAudit`. The folder
 
 The report names the Mac, its accounts and its weaknesses. For this reason, the report stays out of the Desktop and Documents folders, which iCloud can sync.
 
-Under sudo, the audit writes into a temporary folder that only root can read. Your own shell then copies the report into the log folder. Root never writes into a folder that you can change.
+Under sudo, the audit writes into a temporary folder that only root can read. Your own shell then copies the report into the log folder. Root never writes into a folder that you can change. The launcher asks for the password once, and sudo does not keep it. If you press Ctrl-C during the audit, the launcher cancels it and removes the temporary folder.
 
 ## Limitations
 
@@ -113,6 +113,7 @@ Under sudo, the audit writes into a temporary folder that only root can read. Yo
 - NET-04 matches known product names in application, launchd and `/opt` folders. It does not find renamed or unlisted tools.
 - The Wi-Fi checks read installed profiles. They do not check networks that a user added by hand.
 - The OS checks depend on the SOFA feed. The audit skips a macOS version that is newer than the feed.
+- SEC-04 accepts the grace period of a passcode profile only when the current setting of the signed-in user agrees with it.
 - Slow commands stop after 60 seconds. The audit skips a check that times out.
 
 ## Signing and quarantine
@@ -174,7 +175,7 @@ The default destination is `~/Desktop`. The script renames an existing app at th
 /usr/bin/python3 -I test_jamf_host_audit.py
 ```
 
-The tests replay recorded command output through the `--fixture` option. They need no admin rights, and they do not read the real state of the Mac.
+The tests replay recorded command output through the `--fixture` option and run a copy of the launcher with a stand-in for `sudo`. They need no admin rights, and they do not read the real state of the Mac.
 
 The audit accepts `--fixture` only when the environment sets `JAMF_HOST_AUDIT_FIXTURE=1`. The tests set this variable for you.
 
